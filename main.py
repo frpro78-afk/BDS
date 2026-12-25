@@ -26,18 +26,17 @@ class Cfg:
     JWT_EXPIRE_MIN = int(os.getenv("JWT_EXPIRE_MINUTES", "10080"))
 
     RAW_DB = os.getenv("DATABASE_URL", "sqlite:///./bds.db")
-    # Render Postgres gives postgres:// — SQLAlchemy wants postgresql://
     DATABASE_URL = RAW_DB.replace("postgres://", "postgresql://", 1)
 
     ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@bds.in").lower()
     ADMIN_INITIAL_PASSWORD = os.getenv("ADMIN_INITIAL_PASSWORD", "HR1904")
 
     UPI_VPA = os.getenv("UPI_VPA", "Harshsinghs@fam")
-    PAYMENT_MODE = os.getenv("PAYMENT_MODE", "sandbox")   # sandbox | razorpay | cashfree
+    PAYMENT_MODE = os.getenv("PAYMENT_MODE", "sandbox")
     UPI_EXPIRY_SEC = int(os.getenv("UPI_EXPIRY_SECONDS", "180"))
-    COD_ADVANCE_PAISE = int(os.getenv("COD_ADVANCE_PAISE", "11000"))  # ₹110
-    UPI_DISCOUNT_PAISE = int(os.getenv("UPI_DISCOUNT_PAISE", "5000")) # ₹50
-    BDS_MULTIPLIER = 0.60   # pay 60% of MRP => 40% off
+    COD_ADVANCE_PAISE = int(os.getenv("COD_ADVANCE_PAISE", "11000"))
+    UPI_DISCOUNT_PAISE = int(os.getenv("UPI_DISCOUNT_PAISE", "5000"))
+    BDS_MULTIPLIER = 0.60
 
 cfg = Cfg()
 
@@ -68,6 +67,9 @@ class User(Base):
     full_name = Column(String, nullable=False)
     role = Column(String, default="customer")
     created_at = Column(DateTime, default=datetime.utcnow)
+    addresses = relationship("Address", back_populates="user", cascade="all, delete-orphan")
+    orders = relationship("Order", back_populates="user")
+    reviews = relationship("Review", back_populates="user")
 
 class Product(Base):
     __tablename__ = "products"
@@ -140,6 +142,7 @@ class Order(Base):
     status_timestamps = Column(Text, default="{}")
     estimated_delivery = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+    user = relationship("User", back_populates="orders")
     items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
     payments = relationship("Payment", back_populates="order", cascade="all, delete-orphan")
 
@@ -184,6 +187,8 @@ class Review(Base):
     body = Column(Text, default="")
     verified_purchase = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+    product = relationship("Product", back_populates="reviews")
+    user = relationship("User", back_populates="reviews")
 
 class Address(Base):
     __tablename__ = "addresses"
@@ -197,6 +202,7 @@ class Address(Base):
     state = Column(String, default="")
     pincode = Column(String, default="")
     is_default = Column(Boolean, default=False)
+    user = relationship("User", back_populates="addresses")
 
 class AdminLog(Base):
     __tablename__ = "admin_logs"
@@ -300,7 +306,7 @@ class AddressIn(BaseModel):
 class CheckoutIn(BaseModel):
     items: List[CartItemIn]
     address: AddressIn
-    payment_method: str  # upi | cod
+    payment_method: str
 
 class StatusUpdateIn(BaseModel):
     status: str
@@ -317,14 +323,9 @@ class ReviewIn(BaseModel):
 
 # ---------------- PRICING ENGINE ----------------
 def compute_bds_price(mrp_paise: int) -> int:
-    """BDS price = MRP * 0.60 (40% discount). Integer paise."""
     return int(round(mrp_paise * cfg.BDS_MULTIPLIER))
 
 def compute_totals(items_snapshot: list, payment_method: str, db: Session) -> dict:
-    """
-    items_snapshot: list of (variant_id, quantity) already validated server-side.
-    Returns full paise breakdown. Never trusts frontend prices.
-    """
     subtotal = 0
     bds_price_sum = 0
     line_items = []
@@ -373,7 +374,6 @@ def compute_totals(items_snapshot: list, payment_method: str, db: Session) -> di
 # ---------------- UPI QR ----------------
 def build_upi_link(amount_paise: int, note: str) -> str:
     amt = amount_paise / 100.0
-    # Common UPI deep-link. pn = payee name.
     return (f"upi://pay?pa={cfg.UPI_VPA}&pn=BDS%20Big%20Daddy%20Shop"
             f"&am={amt:.2f}&cu=INR&tn={note}")
 
@@ -398,7 +398,6 @@ app.add_middleware(
     allow_methods=["*"], allow_headers=["*"],
 )
 
-# ---------- Health ----------
 @app.get("/api/health")
 def health():
     return {"ok": True, "app": cfg.APP_NAME, "env": cfg.ENVIRONMENT,
@@ -463,7 +462,6 @@ def serialize_product(p: Product, db: Session) -> dict:
     variants = []
     for v in p.variants:
         if not v.enabled: continue
-        # earliest expiry from batches for this variant
         batches = db.query(Batch).filter(Batch.variant_id == v.id,
                                          Batch.quantity > 0).order_by(Batch.expiry_date).all()
         nearest = batches[0] if batches else None
@@ -520,7 +518,6 @@ def add_review(pid: int, p: ReviewIn, u: User = Depends(get_current_user),
                db: Session = Depends(get_db)):
     prod = db.query(Product).filter(Product.id == pid).first()
     if not prod: raise HTTPException(404, "Product not found")
-    # verified_purchase = user has a paid order containing this product
     verified = False
     paid_orders = db.query(Order).filter(Order.user_id == u.id,
                                          Order.payment_status == "paid").all()
@@ -551,13 +548,11 @@ def orders_init(p: CheckoutIn, u: User = Depends(get_current_user),
     snap = [(it.variant_id, it.quantity) for it in p.items]
     totals = compute_totals(snap, p.payment_method, db)
 
-    # stock decrement (reserve) — atomic per-variant
     for li in totals["line_items"]:
         v = db.query(Variant).filter(Variant.id == li["variant_id"]).first()
         if v.stock < li["quantity"]:
             raise HTTPException(400, "Stock changed, please refresh")
         v.stock -= li["quantity"]
-        # pick FIFO batch
         batch = db.query(Batch).filter(Batch.variant_id == v.id,
                                        Batch.quantity > 0).order_by(Batch.expiry_date).first()
         if batch:
@@ -574,7 +569,7 @@ def orders_init(p: CheckoutIn, u: User = Depends(get_current_user),
         upi_extra_discount_paise=totals["upi_extra_discount_paise"],
         shipping_paise=totals["shipping_paise"],
         total_paise=totals["total_paise"],
-        advance_paid_paise=0,  # filled after payment success
+        advance_paid_paise=0,
         cod_remaining_paise=totals["cod_remaining_paise"],
         payment_method=p.payment_method, payment_status="pending",
         status="pending",
@@ -585,12 +580,11 @@ def orders_init(p: CheckoutIn, u: User = Depends(get_current_user),
     for li in totals["line_items"]:
         db.add(OrderItem(order_id=order.id, **li))
 
-    # Payment record
     if p.payment_method == "upi":
         amount = totals["total_paise"]
         method = "upi"
     else:
-        amount = totals["advance_paid_paise"]   # ₹110 advance
+        amount = totals["advance_paid_paise"]
         method = "cod_advance"
 
     expires = datetime.utcnow() + timedelta(seconds=cfg.UPI_EXPIRY_SEC)
@@ -678,7 +672,6 @@ def cancel_order(oid: int, u: User = Depends(get_current_user), db: Session = De
         raise HTTPException(400, "Cannot cancel — order already in fulfilment")
     if o.payment_status == "paid":
         raise HTTPException(400, "Paid orders need admin intervention for refund")
-    # restore stock
     for it in o.items:
         v = db.query(Variant).filter(Variant.id == it.variant_id).first()
         if v: v.stock += it.quantity
@@ -686,12 +679,10 @@ def cancel_order(oid: int, u: User = Depends(get_current_user), db: Session = De
     db.commit()
     return {"ok": True}
 
-# ---------- Payment status polling (server-side expiry) ----------
 @app.get("/api/payments/{pay_id}/status")
 def payment_status(pay_id: int, db: Session = Depends(get_db)):
     p = db.query(Payment).filter(Payment.id == pay_id).first()
     if not p: raise HTTPException(404, "Payment not found")
-    # Server-side expiry
     if p.status == "pending" and p.expires_at and datetime.utcnow() > p.expires_at:
         p.status = "expired"
         db.commit()
@@ -702,20 +693,16 @@ def payment_status(pay_id: int, db: Session = Depends(get_db)):
         "sandbox_mode": cfg.PAYMENT_MODE == "sandbox",
     }
 
-# ---------- Pincode serviceability (basic) ----------
 @app.get("/api/pincode/{pin}")
 def pincode_check(pin: str):
     if not pin.isdigit() or len(pin) != 6:
         raise HTTPException(400, "Invalid pincode")
-    # real serviceability needs courier API; here we estimate by first digit
     eta_days = 2 + (int(pin[0]) % 5)
     return {"pincode": pin, "serviceable": True, "eta_days": eta_days,
             "cod_available": True, "message": f"Delivery in {eta_days}-{eta_days+2} days"}
 
-# ---------- Support ----------
 @app.post("/api/support")
 def support_ticket(body: dict, db: Session = Depends(get_db)):
-    # Minimal: log to AdminLog with admin_id=NULL
     log = AdminLog(admin_id=None, action="support_ticket",
                    meta=json.dumps(body, default=str))
     db.add(log); db.commit()
@@ -783,7 +770,6 @@ def admin_update_product(pid: int, p: ProductIn, a: User = Depends(get_current_a
     prod.featured = p.featured
     prod.enabled = p.enabled
     db.flush()
-    # simple variant replace strategy (cascade deletes batches — be careful in prod)
     existing_ids = {v.id for v in prod.variants}
     seen_ids = set()
     for v in p.variants:
@@ -910,7 +896,6 @@ def admin_verify_payment(p: PaymentVerifyIn, a: User = Depends(get_current_admin
             ts = json.loads(o.status_timestamps or "{}")
             ts["order_confirmed"] = datetime.utcnow().isoformat()
             o.status_timestamps = json.dumps(ts)
-            # COD remaining is paid on delivery — payment_status stays pending until then
             o.payment_status = "cod_advance_paid"
     admin_log(db, a.id, "verify_payment", {"payment_id": pay.id, "ref": p.transaction_ref})
     db.commit()
@@ -935,7 +920,6 @@ def admin_set_status(oid: int, s: StatusUpdateIn, a: User = Depends(get_current_
         except Exception:
             pass
     if s.status == "delivered":
-        # COD — collect remaining at delivery
         if o.payment_method == "cod":
             o.payment_status = "paid"
             o.advance_paid_paise = o.total_paise
@@ -988,8 +972,6 @@ def admin_change_password(body: dict, a: User = Depends(get_current_admin),
 def seed_demo_products(db: Session):
     if db.query(Product).count() > 0:
         return
-    # ⚠️ Real brands; MRP values are placeholders — admin MUST verify & set real MRP.
-    # Batch / expiry intentionally left empty — admin adds via inventory panel.
     demo = [
         {"brand": "MuscleBlaze", "name": "Biozyme Performance Whey",
          "category": "whey", "mrp": 3499,
@@ -1042,7 +1024,7 @@ def seed_demo_products(db: Session):
             size=d["size"], flavour=d["flavour"],
             mrp_paise=d["mrp"] * 100,
             price_paise=compute_bds_price(d["mrp"] * 100),
-            stock=0,  # ⚠️ admin must add stock + batch via inventory
+            stock=0,
         )
         db.add(v)
     db.commit()
@@ -1074,7 +1056,6 @@ def serve_index():
         return FileResponse(INDEX)
     return JSONResponse({"message": "index.html not found"})
 
-# Catch-all for SPA hash routes (not needed for hash but safe)
 @app.get("/{full_path:path}")
 def spa_catchall(full_path: str):
     if full_path.startswith("api/"):
